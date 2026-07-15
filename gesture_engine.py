@@ -891,6 +891,12 @@ class GestureProcessor:
 
         self._lm_filters = None  # populated on first frame
 
+        # ── Fix A: Pre-allocated numpy buffers ────────────────────────────────
+        # Avoids ~120 heap allocations/second from np.array() and np.zeros_like()
+        # in the per-frame hot path.
+        self._raw_lm_buf      = np.zeros((21, 2), dtype=np.float32)
+        self._filtered_lm_buf = np.zeros((21, 2), dtype=np.float32)
+
         # Depth size metric filter
         self._size_filter = depth_metrics.EMAFilter(alpha=SIZE_EMA_ALPHA)
 
@@ -919,23 +925,21 @@ class GestureProcessor:
         self._depth_z_ema = _SimpleEMA(alpha=0.08)  # very smooth skeleton scaling
 
         # ── Pointing-Mode State Machine ───────────────────────────────────────
-        # is_pointing is the CONFIRMED mode (after hysteresis). is_pointing_raw
-        # is the per-frame detection result used to drive the counters.
-        # Both live entirely on CameraThread — no lock needed (verified: the
-        # camera loop creates the processor and is the sole caller of process()).
-        self.is_pointing: bool = False              # confirmed mode (read by camera loop)
-        self._point_enter_ctr: int = 0             # consecutive frames of pointing pose
-        self._point_exit_ctr:  int = 0             # consecutive frames of non-pointing pose
-
-        # _point_blend is [0.0, 1.0] — 0 = fully non-pointing params/anchor,
-        # 1 = fully pointing params/anchor. Interpolated over POINTING_BLEND_FRAMES
-        # at every mode transition to prevent hard parameter jumps.
+        self.is_pointing: bool = False
+        self._point_enter_ctr: int = 0
+        self._point_exit_ctr:  int = 0
         self._point_blend: float = 0.0
 
-        # Separate slow EMA used ONLY for OEF parameter tuning (much slower
-        # time constant than _depth_z_ema). Prevents the filter's own params
-        # from oscillating in sync with fast depth changes.
-        self._oef_depth_ema = _SimpleEMA(alpha=0.03)  # ~33-frame time constant
+        # Separate slow EMA for OEF parameter tuning only.
+        self._oef_depth_ema = _SimpleEMA(alpha=0.03)
+
+        # ── Fix C: Cached OEF blend state ─────────────────────────────────────
+        # Skip re-applying filter params when neither _point_blend nor depth has
+        # changed meaningfully, saving 6 float assignments per stable frame.
+        self._last_oef_depth_z: float   = -1.0
+        self._last_point_blend: float   = -1.0
+        self._cached_lm_min_cutoff: float = OEF_MIN_CUTOFF
+        self._cached_lm_beta: float       = OEF_BETA
 
     @staticmethod
     def _is_pointing_raw(raw_lm_np: np.ndarray) -> bool:
@@ -987,14 +991,15 @@ class GestureProcessor:
         now = time.perf_counter()
 
         # ── 1. Extract and Rotate Landmarks ─────────────────────────────────
-        raw_lm_np = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
+        # Fix A: Fill the pre-allocated buffer in-place rather than allocating
+        # a new array every frame (avoids ~60 numpy allocs/sec).
+        raw_lm_np = self._raw_lm_buf
+        for _i, _lm in enumerate(lms):
+            raw_lm_np[_i, 0] = _lm.x
+            raw_lm_np[_i, 1] = _lm.y
 
-        # The OS display is rotated (e.g. 90 or -90), which we use to correctly
-        # map target_width (1080) and target_height (1920).
-        # However, the camera itself is sitting horizontally on top of the monitor.
-        # Therefore, the camera's sensor axes perfectly align with the physical world.
-        # We DO NOT need to mathematically rotate the landmarks.
-        raw_lm_np = raw_lm_np
+        # Camera axes align with the physical world — no rotation needed.
+        # raw_lm_np is already in the correct frame.
 
         # ── Pointing-Mode Detection + Hysteresis ─────────────────────────────
         # Classify each frame independently, then require N consecutive frames
@@ -1075,17 +1080,25 @@ class GestureProcessor:
         oef_depth_z  = max(0.5, min(2.0, self._oef_depth_ema.update(raw_depth_z)))
         depth_factor = max(1.0, math.sqrt(oef_depth_z))
 
-        # Blend OEF params between default and pointing-specific using _point_blend
-        # so filter behaviour transitions smoothly across mode changes.
+        # Blend OEF params between default and pointing-specific using _point_blend.
         target_min_cutoff = (POINTING_OEF_MIN_CUTOFF * self._point_blend
                              + OEF_MIN_CUTOFF         * (1.0 - self._point_blend))
         target_beta       = (POINTING_OEF_BETA * self._point_blend
                              + OEF_BETA        * (1.0 - self._point_blend))
 
-        self._filter_x._min_cutoff = target_min_cutoff * depth_factor
-        self._filter_y._min_cutoff = target_min_cutoff * depth_factor
-        self._filter_x._beta       = target_beta / depth_factor
-        self._filter_y._beta       = target_beta / depth_factor
+        # Fix C: Only re-apply filter params when depth or blend has changed
+        # meaningfully. Skips 6 float assignments on stable frames.
+        _depth_changed = abs(oef_depth_z - self._last_oef_depth_z) > 0.01
+        _blend_changed = abs(self._point_blend - self._last_point_blend) > 0.005
+        if _depth_changed or _blend_changed:
+            self._filter_x._min_cutoff = target_min_cutoff * depth_factor
+            self._filter_y._min_cutoff = target_min_cutoff * depth_factor
+            self._filter_x._beta       = target_beta / depth_factor
+            self._filter_y._beta       = target_beta / depth_factor
+            self._cached_lm_min_cutoff = target_min_cutoff * depth_factor
+            self._cached_lm_beta       = target_beta / depth_factor
+            self._last_oef_depth_z     = oef_depth_z
+            self._last_point_blend     = self._point_blend
 
 
         # ── 2. One Euro Filter — adaptive smooth cursor ─────────────────────
@@ -1202,18 +1215,19 @@ class GestureProcessor:
                     _OneEuroFilter(TARGET_FPS, min_cutoff=OEF_MIN_CUTOFF, beta=OEF_BETA, d_cutoff=1.0)
                 ))
 
-        # Sync all landmark filters to the exact dynamic parameters of the cursor.
-        # This prevents the palm and fingertips from tearing apart during fast moves,
-        # forcing the skeleton to remain rigid and perfectly in sync with the cursor.
-        lm_min_cutoff = target_min_cutoff * depth_factor
-        lm_beta       = target_beta / depth_factor
-        for i in range(21):
-            self._lm_filters[i][0]._min_cutoff = lm_min_cutoff
-            self._lm_filters[i][0]._beta       = lm_beta
-            self._lm_filters[i][1]._min_cutoff = lm_min_cutoff
-            self._lm_filters[i][1]._beta       = lm_beta
+        # Fix C: Use the cached params (updated above only when changed).
+        # Fix A: Sync params only when cache was refreshed; write into the
+        #        pre-allocated filtered_lm_buf instead of np.zeros_like().
+        if _depth_changed or _blend_changed:
+            _lmc = self._cached_lm_min_cutoff
+            _lmb = self._cached_lm_beta
+            for i in range(21):
+                self._lm_filters[i][0]._min_cutoff = _lmc
+                self._lm_filters[i][0]._beta       = _lmb
+                self._lm_filters[i][1]._min_cutoff = _lmc
+                self._lm_filters[i][1]._beta       = _lmb
 
-        filtered_lm_np = np.zeros_like(raw_lm_np)
+        filtered_lm_np = self._filtered_lm_buf
         for i in range(21):
             filtered_lm_np[i, 0] = self._lm_filters[i][0].filter(raw_lm_np[i, 0], dt)
             filtered_lm_np[i, 1] = self._lm_filters[i][1].filter(raw_lm_np[i, 1], dt)
@@ -1443,7 +1457,7 @@ def _camera_loop_legacy(
 
     with _hands_mod.Hands(                      # type: ignore[name-defined]
         static_image_mode=False,
-        max_num_hands=2,
+        max_num_hands=4,
         model_complexity=MODEL_COMPLEXITY,      # 0 = lite (Pi), 1 = full (desktop)
         min_detection_confidence=DETECT_CONFIDENCE,
         min_tracking_confidence=TRACK_CONFIDENCE,
@@ -1610,58 +1624,31 @@ def _camera_loop_legacy(
                         pipeline_mode = "ACTIVE"
                         
                     miss_streak = 0
-                    
                     best_hand_lm = None
-                    drop_frame = False
+                    best_size = -1
                     
-                    if len(results.multi_hand_landmarks) == 1:
-                        best_hand_lm = results.multi_hand_landmarks[0].landmark
-                        if prev_pts is not None:
-                            # Still check max jump even if 1 hand
-                            cx = np.mean([(lm.x * roi_w) + roi_x0 for lm in best_hand_lm])
-                            cy = np.mean([(lm.y * roi_h) + roi_y0 for lm in best_hand_lm])
-                            prev_cx = np.mean(prev_pts[:, 0, 0])
-                            prev_cy = np.mean(prev_pts[:, 0, 1])
-                            max_jump = max(roi_w, roi_h) * 0.5
-                            if math.hypot(cx - prev_cx, cy - prev_cy) > max_jump:
-                                drop_frame = True
-                                best_hand_lm = None
-                    else:
-                        if prev_pts is not None:
-                            prev_cx = np.mean(prev_pts[:, 0, 0])
-                            prev_cy = np.mean(prev_pts[:, 0, 1])
-                            best_dist = float('inf')
-                            for hlms in results.multi_hand_landmarks:
-                                lms = hlms.landmark
-                                cx = np.mean([(lm.x * roi_w) + roi_x0 for lm in lms])
-                                cy = np.mean([(lm.y * roi_h) + roi_y0 for lm in lms])
-                                dist = math.hypot(cx - prev_cx, cy - prev_cy)
-                                if dist < best_dist:
-                                    best_dist = dist
-                                    best_hand_lm = lms
-                            max_jump = max(roi_w, roi_h) * 0.5
-                            if best_dist > max_jump:
-                                drop_frame = True
-                                best_hand_lm = None
-                        else:
-                            best_size = -1
-                            for hlms in results.multi_hand_landmarks:
-                                lms = hlms.landmark
-                                min_x, max_x = min(lm.x for lm in lms), max(lm.x for lm in lms)
-                                min_y, max_y = min(lm.y for lm in lms), max(lm.y for lm in lms)
-                                size = (max_x - min_x) * (max_y - min_y)
-                                if size > best_size:
-                                    best_size = size
-                                    best_hand_lm = lms
+                    # Closest Hand Lock: Unconditionally select the hand with the
+                    # largest bounding box area (physically closest to the camera).
+                    # This overrides MediaPipe's confidence sorting and prevents
+                    # fast-moving hands from being dropped by artificial speed limits.
+                    for hlms in results.multi_hand_landmarks:
+                        lms = hlms.landmark
+                        _xy = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
+                        _mn = _xy.min(axis=0)
+                        _mx = _xy.max(axis=0)
+                        size = (_mx[0] - _mn[0]) * (_mx[1] - _mn[1])
+                        if size > best_size:
+                            best_size = size
+                            best_hand_lm = lms
                     
-                    if drop_frame or best_hand_lm is None:
+                    if best_hand_lm is None:
                         miss_streak += 1
                         if miss_streak >= MISS_TOLERANCE_FRAMES:
                             processor.reset()
                             prev_pts = None
                             prev_gray = None
-                        continue # drop frame, optical flow already disabled if we reached here
-                        
+                        continue # optical flow already disabled if we reached here
+                            
                     lm_list = best_hand_lm
                     pts = np.zeros((21, 1, 2), dtype=np.float32)
                     full_lms = []
@@ -1676,7 +1663,6 @@ def _camera_loop_legacy(
                     # Store current frame and all 21 landmarks for optical flow
                     prev_gray = curr_gray_full
                     prev_pts = pts
-
 
                     processor.process(full_lms)
                 else:
@@ -1737,7 +1723,7 @@ def _camera_loop_tasks(
     options   = _mp_vision.HandLandmarkerOptions(
         base_options=base_opts,
         running_mode=_mp_vision.RunningMode.VIDEO,
-        num_hands=2,
+        num_hands=4,
         min_hand_detection_confidence=DETECT_CONFIDENCE,
         min_hand_presence_confidence=PRESENCE_CONFIDENCE,
         min_tracking_confidence=TRACK_CONFIDENCE,
@@ -1906,49 +1892,23 @@ def _camera_loop_tasks(
                         pipeline_mode = "ACTIVE"
                         
                     miss_streak = 0
-                    
                     best_hand_lm = None
-                    drop_frame = False
+                    best_size = -1
                     
-                    if len(result.hand_landmarks) == 1:
-                        best_hand_lm = result.hand_landmarks[0]
-                        if prev_pts is not None:
-                            # Still check max jump even if 1 hand
-                            cx = np.mean([(lm.x * roi_w) + roi_x0 for lm in best_hand_lm])
-                            cy = np.mean([(lm.y * roi_h) + roi_y0 for lm in best_hand_lm])
-                            prev_cx = np.mean(prev_pts[:, 0, 0])
-                            prev_cy = np.mean(prev_pts[:, 0, 1])
-                            max_jump = max(roi_w, roi_h) * 0.5
-                            if math.hypot(cx - prev_cx, cy - prev_cy) > max_jump:
-                                drop_frame = True
-                                best_hand_lm = None
-                    else:
-                        if prev_pts is not None:
-                            prev_cx = np.mean(prev_pts[:, 0, 0])
-                            prev_cy = np.mean(prev_pts[:, 0, 1])
-                            best_dist = float('inf')
-                            for lms in result.hand_landmarks:
-                                cx = np.mean([(lm.x * roi_w) + roi_x0 for lm in lms])
-                                cy = np.mean([(lm.y * roi_h) + roi_y0 for lm in lms])
-                                dist = math.hypot(cx - prev_cx, cy - prev_cy)
-                                if dist < best_dist:
-                                    best_dist = dist
-                                    best_hand_lm = lms
-                            max_jump = max(roi_w, roi_h) * 0.5
-                            if best_dist > max_jump:
-                                drop_frame = True
-                                best_hand_lm = None
-                        else:
-                            best_size = -1
-                            for lms in result.hand_landmarks:
-                                min_x, max_x = min(lm.x for lm in lms), max(lm.x for lm in lms)
-                                min_y, max_y = min(lm.y for lm in lms), max(lm.y for lm in lms)
-                                size = (max_x - min_x) * (max_y - min_y)
-                                if size > best_size:
-                                    best_size = size
-                                    best_hand_lm = lms
+                    # Closest Hand Lock: Unconditionally select the hand with the
+                    # largest bounding box area (physically closest to the camera).
+                    # This overrides MediaPipe's confidence sorting and prevents
+                    # fast-moving hands from being dropped by artificial speed limits.
+                    for lms in result.hand_landmarks:
+                        _xy = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
+                        _mn = _xy.min(axis=0)
+                        _mx = _xy.max(axis=0)
+                        size = (_mx[0] - _mn[0]) * (_mx[1] - _mn[1])
+                        if size > best_size:
+                            best_size = size
+                            best_hand_lm = lms
                     
-                    if drop_frame or best_hand_lm is None:
+                    if best_hand_lm is None:
                         miss_streak += 1
                         if miss_streak >= MISS_TOLERANCE_FRAMES:
                             processor.reset()
